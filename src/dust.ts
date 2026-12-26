@@ -32,7 +32,7 @@ export class Dust {
       }`,
   });
   private pool: PointPool<Puff>;
-  /** wind speed toward -x (units/s); the older a cloud, the more it is carried along */
+  /** wind speed toward -x (units/s, negative blows toward +x); the older a cloud, the more it is carried along */
   windSpeed = 0;
   /** the height of the ground at (x, z): puffs thrown with a gravity ride up the slopes, hop, and fall back onto them */
   ground: ((x: number, z: number) => number) | null = null;

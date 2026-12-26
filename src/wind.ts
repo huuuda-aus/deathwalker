@@ -3,8 +3,10 @@
  * of the smoke and the speed of the leaves and papers agree. Blows toward -x (the way the mech walks).
  */
 export class Wind {
-  /** current speed (world units/s), always blowing toward -x */
+  /** current speed (world units/s), its direction is `dir` */
   speed = 1.5;
+  /** +1 blows toward -x (the way the mech walks: the city), -1 toward +x (into its face: the desert) */
+  dir = 1;
   /** distance the air has travelled so far; drives the haze texture offset */
   travelled = 0;
   private t = 0;

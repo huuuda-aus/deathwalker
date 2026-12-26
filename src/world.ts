@@ -73,7 +73,7 @@ export class World {
   private readonly groundMaterial: THREE.MeshStandardMaterial;
   /** the parts of broken roadside props, flying and settling */
   private readonly wreck: Wreckage;
-  private readonly sceneryEnv: SceneryEnv;
+  readonly sceneryEnv: SceneryEnv;
   /** the roadside prop hit by the last raycastScenery() */
   hitScenery: Scenery | null = null;
   /** the bunker's blast doors, once their chunk has been built (they keep their state when it is unloaded and built again) */
@@ -268,7 +268,7 @@ export class World {
   }
 
   /** the bare ground's height at (x, z): the dunes' (0 in the city), plus the crater's floor or lip if there is one */
-  groundHeight(x: number, z: number): number { return terrainHeight(x, z) + this.craters.heightAt(x, z); }
+  groundHeight(x: number, z: number): number { return (this.corridor?.floorAt(x, z) ?? terrainHeight(x, z)) + this.craters.heightAt(x, z); }
 
   /** Is the point inside any intact building member? */
   solidAt(x: number, y: number, z: number): boolean {
@@ -386,6 +386,11 @@ export class World {
 
   /** the hall behind the doors (set by the game): its lamps can be shot out */
   corridor: Corridor | null = null;
+  /**
+   * Inside the hall a shot that meets nothing goes into the void, and the aim settles on this depth (the mech's own): set while the mech is
+   * in the hall, null elsewhere (where the backdrop behind the city catches it).
+   */
+  voidZ: number | null = null;
   raycastHall(ray: THREE.Ray, out: THREE.Vector3): number { return this.corridor ? this.corridor.raycastShell(ray, out) : Infinity; }
   raycastLamps(ray: THREE.Ray, out: THREE.Vector3): number { return this.corridor ? this.corridor.raycast(ray, out) : Infinity; }
 

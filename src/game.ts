@@ -1,7 +1,7 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { Input } from './input';
-import { Mech, setMechEnvironment, LANE } from './mech';
+import { Mech, MECH_REFLECTIVE, LANE } from './mech';
+import { Reflections } from './mechSkin';
 import { castRay, newHit } from './targeting';
 import { World } from './world';
 import { Environment } from './environment';
@@ -9,10 +9,10 @@ import { Sky } from './sky';
 import { Wind } from './wind';
 import { Litter } from './litter';
 import { SandWind } from './sandWind';
-import { Corridor, CORRIDOR_LENGTH } from './corridor';
+import { Corridor, CORRIDOR_LENGTH, LAMP, cavernBehind } from './corridor';
 import { DOOR_OFFSET_Z, PORTAL_D } from './blastDoor';
 import { Footprints } from './footprints';
-import { terrain, terrainHeight } from './terrain';
+import { terrain, terrainHeight, type Road } from './terrain';
 import { Rain } from './rain';
 import { FootSplasher, SplashFx } from './water';
 import { Fx } from './fx';
@@ -46,6 +46,8 @@ import { Post } from './post';
 import { CAM_DIST, FOLLOW_OFFSET, LEVEL, LEVELS, LEVEL_NO, LevelRunner, endDoorX, SCREEN_W, START_MECH_X, type LevelEvent } from './level';
 import { DEBUG, PLAYER, CAMERA, MECH_DEATH, CRATER, CASING, STORM } from './config';
 import { Casings } from './casings';
+import { Glass } from './glass';
+import { Electric } from './electric';
 
 /** adaptive resolution tuning (ms are per-frame averages over one second) */
 const RES = { minRatio: 1, step: 0.25, slowMs: 20, fastMs: 17.5, raiseAfter: 10, settleMs: 15000 };
@@ -92,6 +94,7 @@ export class Game {
   private readonly litter: Litter | null;
   private readonly sand: Dust | null;
   private readonly sandWind: SandWind | null;
+  private readonly sandTint = new THREE.Color();
   /** the hall behind the blast doors (levels that end at a bunker) and whether the mech is in it */
   private readonly corridor: Corridor | null;
   private indoors = false;
@@ -113,10 +116,15 @@ export class Game {
   private readonly hud: Hud;
   private readonly mechDeath: MechDeath;
   private readonly casings: Casings;
+  /** the glass of burst lamps */
+  private readonly glass: Glass;
+  /** machines shorting out: arcs, sparks, the blue flash */
+  private readonly electric: Electric;
   private readonly lightning: Lightning;
   private readonly hemi = new THREE.HemisphereLight();
   /** the look of the scene being played: light, fog, sky, haze, rain (fades from scene to scene) */
   private readonly env = new Environment(LEVEL[0].environment);
+  private readonly reflections: Reflections;
   private readonly score = new Score();
   private readonly endScreen: EndScreen;
   /** the level is cleared: the mech cannot be hurt, and the level complete screen is on its way (seconds) */
@@ -192,7 +200,9 @@ export class Game {
     this.applyAspect();
 
     // neutral studio reflections on the mech only, so silver/black reads as metal under coloured light
-    setMechEnvironment(new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture);
+    // the mech's metal reflects the scene it is in (its sky, its ground, its sun), re-made as the look changes
+    this.reflections = new Reflections(renderer, MECH_REFLECTIVE);
+    this.reflections.update(this.env.now, 0);
     scene.add(this.hemi);
     this.lightning = new Lightning(scene, (a) => this.shakeScreen(this.boltShake.set(this.camX, 0, 0), a));
     sun.position.set(-30, 25, 20);
@@ -203,12 +213,18 @@ export class Game {
 
     this.dust = new Dust(scene);
     this.debris = new Debris(scene, this.dust);
-    const road = LEVELS[LEVEL_NO - 1].approach === 'bunker' ? { doorX: endDoorX(), full: 24, to: 74, zc: 0.5, halfWidth: 10, hall: PORTAL_D + CORRIDOR_LENGTH + 2 } : null;
+    const road: Road | null = LEVELS[LEVEL_NO - 1].approach === 'bunker' ? { doorX: endDoorX(), full: 24, to: 74, zc: 0.5, halfWidth: 10, hall: PORTAL_D + CORRIDOR_LENGTH + 2 } : null;
     this.world = new World(scene, this.debris, this.dust, LEVELS[LEVEL_NO - 1].world, road);
     this.sky = new Sky(scene);
-    this.corridor = road ? new Corridor(scene, road.doorX, road.zc + DOOR_OFFSET_Z, terrainHeight(road.doorX, road.zc + DOOR_OFFSET_Z)) : null;
+    if (road) {
+      // the ground drops into the cavern behind the hall before anything is stood on it
+      const floorY = terrainHeight(road.doorX, road.zc + DOOR_OFFSET_Z);
+      road.cavern = cavernBehind(road.doorX, road.zc + DOOR_OFFSET_Z, floorY);
+      this.corridor = new Corridor(scene, road.doorX, road.zc + DOOR_OFFSET_Z, floorY, this.world.sceneryEnv);
+    } else this.corridor = null;
     this.world.corridor = this.corridor;
     const desert = LEVELS[LEVEL_NO - 1].world === 'desert';
+    this.wind.dir = desert ? -1 : 1;
     this.litter = desert ? null : new Litter(scene, this.wind);
     this.sand = desert ? new Dust(scene) : null;
     this.sandWind = this.sand ? new SandWind(this.sand) : null;
@@ -273,6 +289,25 @@ export class Game {
       },
     };
     this.explosions = new Explosions({ scene, fx: this.fx, dust, world, debris });
+    // a machine in the cavern shot to pieces goes up (no scorch: it is over the pit)
+    if (this.corridor) {
+      // an electrical one shorts out instead: a small bang, and the arcs, sparks and blue flash of the short
+      this.corridor.onMachineDestroyed = (at, radius, scale, short) => {
+        if (!short) { this.explosions.detonate(at, radius, scale, 1, false); return; }
+        this.explosions.detonate(at, radius * 0.6, scale * 0.45, 0.6, false);
+        this.electric.burst(short.box, short.targets, short.power);
+      };
+      this.corridor.onMachineSparking = (body) => this.electric.crackle(body);
+      // and the fragments it throws out land on the hall's floor as rubble: they tumble, roll, and the mech kicks them about
+      const chunkColor = new THREE.Color();
+      this.corridor.onMachineChunk = (at, color, size, vel) => debris.spawn(at, chunkColor.setHex(color), size, vel, (x, z, y) => world.surfaceTop(x, z, y));
+      // a lamp bursts: its glass flies apart in slivers that rain down (off the mech, if it stands under them) and lie glinting on the floor
+      const along = new THREE.Vector3(LAMP.length * 0.9, 0.05, 0.25), round = new THREE.Vector3(0.6, 0.6, 0.6);
+      this.corridor.onShatter = (at, dir, tube) => {
+        this.fx.burst(at, 8, 1.8, [0xdfeeff, 0xffffff], true, 0.4);
+        this.glass.burst(at, dir, tube ? 70 : 45, tube ? along : round);
+      };
+    }
     this.world.setExplosions(this.explosions);
     this.shells = new Shells({ scene, fx: this.fx, dust, world, debris, explosions: this.explosions, colliders: this.mech.colliders, onPlayerHit: (n) => this.hurtPlayer(n) });
     this.missiles = new Missiles({
@@ -284,6 +319,9 @@ export class Game {
       shake: (x, amount) => this.shakeScreen(this.boltShake.set(x, 0, 0), amount),
     });
     this.casings = new Casings(scene, (x, z, y) => world.surfaceTop(x, z, y));
+    this.electric = new Electric(scene);
+    this.electric.surface = (x, z, y) => world.surfaceTop(x, z, y);
+    this.glass = new Glass(scene, (x, z, y) => world.surfaceTop(x, z, y), this.mech.colliders);
     this.weapon = new Weapon({ fx: this.fx, world, dust, debris, enemies: this.enemies.list, onShot: (gun) => this.ejectCasings(gun) });
     this.mechDeath = new MechDeath({
       scene, fx: this.fx, dust, explosions: this.explosions, floor: (x, z, y) => world.surfaceTop(x, z, y),
@@ -350,7 +388,9 @@ export class Game {
     const { renderer, scene, camera, mech } = this;
     const was = mech.root.visible;
     mech.root.visible = true;
+    mech.showFlames(true);               // (and the muzzle flames, hidden until the first shot)
     try { await renderer.compileAsync(scene, camera); } catch { /* the first frame compiles whatever is left */ }
+    mech.showFlames(false);
     mech.root.visible = was;
   }
 
@@ -465,6 +505,8 @@ export class Game {
     this.shake = 0;
     this.mechDeath.clear();
     this.casings.clear();
+    this.glass.clear();
+    this.electric.clear();
     this.footprints.clear();
     this.world.craters.clear();
     this.mech.root.visible = true;
@@ -592,6 +634,7 @@ export class Game {
     this.mouseNdc.set(locked ? locked.x : input.mouse.x, locked ? locked.y : input.mouse.y);
     this.reticlePx = locked ? this.lock.reticlePx : input.mousePx;
     raycaster.setFromCamera(this.mouseNdc, this.camera);
+    this.world.voidZ = this.indoors ? mech.root.position.z : null;
     castRay(raycaster.ray, this.enemies.list, this.world, this.aimHit);
     mech.firing = this.weapon.firing;
     mech.update(dt, this.vx + this.autoVx, this.vz, this.aimHit.point);
@@ -654,6 +697,7 @@ export class Game {
     this.sandWind?.setEnabled(!inside);
     this.env.update(dt);
     const look = this.env.now;
+    this.reflections.update(look, dt);
     rain.scale = look.rain;
     // lightning: the sun and the sky's light jump up for a moment and the scene is lit hard from above
     const flash = this.lightning.level;
@@ -679,19 +723,21 @@ export class Game {
     sfx.update(dt, rain.intensity, this.wind.speed);
 
     this.wind.update(dt);
-    this.dust.windSpeed = this.wind.speed;
-    this.fx.windSpeed = this.wind.speed;
+    // (signed: toward -x is positive; the desert's blows the other way, into the mech's face)
+    this.dust.windSpeed = this.wind.speed * this.wind.dir;
+    this.fx.windSpeed = this.wind.speed * this.wind.dir;
     this.litter?.update(dt, camX);
     this.sandWind?.update(dt, camX);
     this.dust.setColor(look.dustColor);
-    this.sand?.setColor(look.dustColor);
+    // the blown sand is lit by the low sun: the dust's colour lifted toward the sun's
+    this.sand?.setColor(this.sandTint.copy(look.dustColor).lerp(look.sunColor, 0.55).multiplyScalar(1.3));
     this.sky.update(this.camera, now / 1000);
     // the muzzle fire lights the smoke around the barrels
     hazeLights.forEach((v, i) => v.set(muzzlePos[i].x, muzzlePos[i].y, muzzlePos[i].z, weapon.firing ? 0.35 + Math.random() * 0.5 : 0));
     post.setHazeDensityScale(look.hazeDensity * (1 + 0.1 * rain.intensity)); // a downpour thickens the air only a touch
     post.setHazeColor(look.hazeColor);
     post.setShimmer(look.shimmer);
-    post.updateHaze(now / 1000, this.wind.travelled, hazeLights);
+    post.updateHaze(now / 1000, this.wind.travelled * this.wind.dir, hazeLights);
     world.setWeather(now / 1000, rain.intensity, hazeLights);
     this.world.crushScenery(mech.colliders, dt);
     this.world.crushWalls(mech.colliders, dt);
@@ -736,6 +782,8 @@ export class Game {
     this.bullets.update(dt);
     this.explosions.update(dt);
     this.casings.update(dt);
+    this.glass.update(dt);
+    this.electric.update(dt);
 
     this.fx.update(dt);
     this.debris.update(dt);

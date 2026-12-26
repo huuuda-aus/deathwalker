@@ -110,15 +110,24 @@ export class Scenery {
   private readonly partial: boolean;
   /** where each block of a loose structure stands, found when first needed (they do not move until they are thrown off) */
   private readonly partBoxes = new Map<THREE.Object3D, THREE.Box3>();
+  /** told when it comes apart, with the middle of its hit box (a fuel tank goes up, a transformer bursts) */
+  onBreak: ((centre: THREE.Vector3) => void) | null = null;
 
   /**
    * @param half half extents of its hit box (before turning)
    * @param hp hits it takes; a bullet does 1 (a fence or a sign falls to one), a shell much more, the mech walking through it 40 a second
+   * @param baseY what it stands on, if not the ground at (x, z)
    */
-  constructor(readonly kind: string, x: number, z: number, rotY: number, half: THREE.Vector3, private hp: number, parts: THREE.Object3D[], private readonly env: SceneryEnv, metal = false, partial = false) {
+  /** how much punishment it can take in all */
+  private readonly maxHp: number;
+  /** what is left of it, 1 (whole) .. 0 */
+  get health(): number { return Math.max(0, this.hp / this.maxHp); }
+
+  constructor(readonly kind: string, x: number, z: number, rotY: number, half: THREE.Vector3, private hp: number, parts: THREE.Object3D[], private readonly env: SceneryEnv, metal = false, partial = false, baseY?: number) {
     this.metal = metal;
     this.partial = partial;
-    const y = terrainHeight(x, z);
+    this.maxHp = hp;
+    const y = baseY ?? terrainHeight(x, z);
     this.group.position.set(x, y, z);
     this.group.rotation.y = rotY;
     this.group.add(...parts);
@@ -213,11 +222,17 @@ export class Scenery {
     const { dust } = this.env;
     this.group.updateMatrixWorld(true);
     const centre = this.bounds.getCenter(new THREE.Vector3());
-    for (const part of [...this.group.children]) this.throwOff(part, from);
+    // (a part marked to stay, such as the plinth a machine stood on, is left where it is)
+    const parent = this.group.parent;
+    for (const part of [...this.group.children]) {
+      if (part.userData.stay) { parent?.attach(part); continue; }
+      this.throwOff(part, from);
+    }
     const size = tmpBox.copy(this.bounds).getSize(new THREE.Vector3());
-    dust.puff(centre, 3 + Math.round(size.x * size.y * 2), 0.25 + 0.2 * Math.max(size.y, 0.4), 1.4);
+    dust.puff(centre, Math.min(40, 3 + Math.round(size.x * size.y * 2)), 0.25 + 0.2 * Math.min(Math.max(size.y, 0.4), 4), 1.4);
     if (this.metal) this.env.fx().sparks(centre, 8, 3, [0xffd080, 0xffffff]);
     this.group.removeFromParent();
+    this.onBreak?.(centre);
   }
 }
 

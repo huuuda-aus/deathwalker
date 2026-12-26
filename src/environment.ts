@@ -56,7 +56,7 @@ export const ENVIRONMENTS: Record<string, EnvDef> = {
   /** inside the bunker: cold, dim, lit by the hall's own lamps (the sun is gone) */
   bunker: {
     fog: { color: 0x07090b, near: 30, far: 120 },
-    hemi: { sky: 0x4a5560, ground: 0x1c2125, intensity: 0.7 },
+    hemi: { sky: 0x4a5560, ground: 0x1c2125, intensity: 0.4 },     // (dim: where the lamps are shot out it goes dark, but for the sirens)
     sun: { color: 0x9fb4c8, intensity: 0, offset: [34, 6, 4] },
     rim: { color: 0xffffff, intensity: 0 },
     day: 0,

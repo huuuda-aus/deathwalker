@@ -20,7 +20,12 @@ export interface Road {
   halfWidth: number;
   /** how far the hall behind the doors runs (it is hollow: no dune over it) */
   hall: number;
+  /** the cavern behind the hall (set once the hall's floor height is known): no dune there, only a pit far below the hall's floor */
+  cavern?: Cavern;
 }
+
+/** the open dark behind the hall: between x1 and x0, from the hall's far edge (zNear) back to zFar, its bottom at y */
+export interface Cavern { x0: number; x1: number; zNear: number; zFar: number; y: number }
 
 export const terrain: { on: boolean; road: Road | null } = { on: false, road: null };
 
@@ -70,7 +75,12 @@ function valleyRise(x: number, z: number, r: Road): number {
   const cap = 24 * smooth(r.doorX - 0.5, r.doorX - 17, x) * lateral * (1 - tunnel);                         // the huge dune the tunnel is cut into
   // the road runs downhill into the valley: its floor sinks (and the ground either side blends back up to the dunes)
   const dip = -5.5 * smooth(r.doorX + 95, r.doorX + 8, x) * (1 - smooth(r.halfWidth, r.halfWidth + 12, Math.abs(z - r.zc)));
-  return Math.max(depth * Math.max(far, near), cap) + dip;
+  const h = Math.max(depth * Math.max(far, near), cap) + dip;
+  const c = r.cavern;
+  if (!c) return h;
+  // behind the hall the ground drops away into the cavern's pit
+  const cav = smooth(c.x1 - 0.5, c.x1 + 0.5, x) * smooth(c.x0 + 0.5, c.x0 - 0.5, x) * smooth(c.zNear + 0.2, c.zNear - 0.4, z) * smooth(c.zFar - 2, c.zFar, z);
+  return h + (c.y - h) * cav;
 }
 
 /** the ground's height above the flat at (x, z) */
@@ -101,7 +111,10 @@ float valleyRise(vec2 p) {
   float tunnel = sm(${num(r.doorX - r.hall)}, ${num(r.doorX - r.hall + 0.5)}, p.x) * sm(${num(r.doorX + 1.5)}, ${num(r.doorX + 0.5)}, p.x) * (1.0 - sm(10.5, 11.5, abs(p.y - ${num(r.zc - 3)})));
   float cap = 24.0 * sm(${num(r.doorX - 0.5)}, ${num(r.doorX - 17)}, p.x) * lateral * (1.0 - tunnel);
   float dip = -5.5 * sm(${num(r.doorX + 95)}, ${num(r.doorX + 8)}, p.x) * (1.0 - sm(${num(r.halfWidth)}, ${num(r.halfWidth + 12)}, abs(p.y - ${num(r.zc)})));
-  return max(depth * max(far, near), cap) + dip;
+  float h = max(depth * max(far, near), cap) + dip;${r.cavern ? `
+  float cav = sm(${num(r.cavern.x1 - 0.5)}, ${num(r.cavern.x1 + 0.5)}, p.x) * sm(${num(r.cavern.x0 + 0.5)}, ${num(r.cavern.x0 - 0.5)}, p.x) * sm(${num(r.cavern.zNear + 0.2)}, ${num(r.cavern.zNear - 0.4)}, p.y) * sm(${num(r.cavern.zFar - 2)}, ${num(r.cavern.zFar)}, p.y);
+  h = mix(h, ${num(r.cavern.y)}, cav);` : ''}
+  return h;
 }`
     : 'float roadMask(vec2 p) { return 0.0; } float valleyRise(vec2 p) { return 0.0; }';
   return /* glsl */ `
@@ -134,7 +147,9 @@ function roadColour(): string {
   if (!r) return '';
   return /* glsl */ `
   // (no ground inside the hall behind the doors: it has a floor of its own)
-  if (vTPos.x < ${num(r.doorX - 6)} && vTPos.x > ${num(r.doorX - r.hall)} && abs(vTPos.z - ${num(r.zc - 3 + 0.5)}) < 11.0) discard;
+  if (vTPos.x < ${num(r.doorX - 6)} && vTPos.x > ${num(r.doorX - r.hall)} && abs(vTPos.z - ${num(r.zc - 3 + 0.5)}) < 11.0) discard;${r.cavern ? `
+  // (nor in the cavern behind it: that is the dark, with walls of its own)
+  if (vTPos.x < ${num(r.cavern.x0 + 0.5)} && vTPos.x > ${num(r.cavern.x1 - 0.5)} && vTPos.z < ${num(r.cavern.zNear + 0.5)} && vTPos.z > ${num(r.cavern.zFar - 2.5)}) discard;` : ''}
   {
     float road = roadMask(vTPos.xz);
     if (road > 0.0) {
@@ -169,5 +184,5 @@ export function applyTerrain(material: THREE.MeshStandardMaterial): void {
       .replace('#include <common>', `#include <common>\nvarying vec3 vTPos;\n${terrain.road ? glsl() : ''}`)
       .replace('#include <map_fragment>', `#include <map_fragment>\n${roadColour()}`);
   };
-  material.customProgramCacheKey = () => `terrain${terrain.road ? '-road' : ''}`;
+  material.customProgramCacheKey = () => `terrain${terrain.road ? '-road' : ''}${terrain.road?.cavern ? '-cavern' : ''}`;
 }

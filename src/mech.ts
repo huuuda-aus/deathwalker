@@ -2,15 +2,16 @@ import * as THREE from 'three';
 import type { Collider } from './debris';
 import { flameTexture, glowTexture } from './fireTextures';
 import { sfx } from './sfx';
+import { wornGunmetal } from './mechSkin';
 
-/** the mech's main colour: gunmetal */
-const METAL = new THREE.MeshStandardMaterial({ color: 0x59616b, roughness: 0.32, metalness: 0.75 });
-const DARK = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.45, metalness: 0.5 });
+/** the mech's skin: battle-scarred gunmetal (scratched, chipped, sooted; see mechSkin.ts), on the armour and, darker, on the joints and guts */
+const SKIN = wornGunmetal();
+const METAL = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.85, roughness: 1, ...SKIN, bumpScale: 1.2 });
+const DARK = new THREE.MeshStandardMaterial({ color: 0x3a3c40, metalness: 0.6, roughness: 1, ...SKIN, bumpScale: 0.8 });
 const GLOW = new THREE.MeshStandardMaterial({ color: 0xffa040, emissive: 0xff7a00, emissiveIntensity: 2 });
 
-export function setMechEnvironment(env: THREE.Texture): void {
-  for (const [m, k] of [[METAL, 0.45], [DARK, 0.12]] as const) { m.envMap = env; m.envMapIntensity = k; m.needsUpdate = true; }
-}
+/** the mech's metals and how strongly each reflects its surroundings (see Reflections in mechSkin.ts) */
+export const MECH_REFLECTIVE = [{ mat: METAL, k: 1.0 }, { mat: DARK, k: 0.35 }];
 
 /** Uniform scale of the whole mech model (model is authored ~4 units tall). */
 export const MECH_SCALE = 0.5;
@@ -209,11 +210,15 @@ export class Mech {
       toneMapped: false, color: new THREE.Color(3, 2, 1),
     }));
     root.add(glow);
+    // the light is not in the flame's (hidden) group but beside it, always there and only dark between bursts: a light that comes and goes
+    // changes how many lights the scene has, and every lit material in it would rebuild its shader (a freeze at the first shot)
     const light = new THREE.PointLight(0xff9a3c, 0, 9, 2);
-    root.add(light);
-    muzzle.add(root);
+    muzzle.add(root, light);
     return { root, planes, glow, light };
   }
+
+  /** show the muzzle flames (or hide them again) whether firing or not: so their shaders can be compiled before the first shot */
+  showFlames(on: boolean): void { for (const f of this.flames) f.root.visible = on; }
 
   /** Fast, random flicker while firing: length, width, brightness and the odd dropout change every frame. */
   private updateFlames(): void {

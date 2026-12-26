@@ -118,6 +118,7 @@ export class Weapon {
     // rubble is cover: if a chunk lies on the line from the gun to the target, the bullet hits that instead
     // a wall of stones between the gun and what it is aimed at takes the bullet instead
     if (hit.kind !== 'rockwall' && world.wallSegmentHit(muzzle, hit.point, this.cover)) { hit.kind = 'rockwall'; hit.point.copy(this.cover); hit.enemy = undefined; hit.building = undefined; hit.barrel = undefined; hit.explosive = undefined; hit.scenery = undefined; }
+    if (hit.kind === 'void') return;          // into the dark: nothing to hit, nothing to see
     if (hit.kind === 'door') {
       // a vault door: sparks, a ricochet's whine, and a scratch
       fx.sparks(hit.point, 8, 3.5, [0xffd080, 0xffffff]);
@@ -134,11 +135,11 @@ export class Weapon {
       return;
     }
     if (hit.kind === 'lamp') {
-      // a tube bursts: glass, a shower of sparks, and the light goes out
-      const at = world.corridor?.breakHit();
-      fx.sparks(hit.point, 18, 4, [0xffffff, 0xcfe4ff, 0xffd080]);
-      fx.burst(hit.point, 6, 2, [0xcfe4ff, 0xffffff], true, 0.6);
-      if (at) sfx.impact('metal', hit.point);
+      // a lamp bursts (the corridor throws the glass) in a shower of sparks, or a bare fixture rings and swings
+      const what = world.corridor?.hitLamp(this.dir.subVectors(hit.point, muzzle).normalize());
+      if (what === 'shatter') fx.sparks(hit.point, 18, 4, [0xffffff, 0xcfe4ff, 0xffd080]);
+      else if (what === 'clang') fx.sparks(hit.point, 5, 3, [0xffd080, 0xffffff]);
+      if (what) sfx.impact('metal', hit.point);
       return;
     }
     if (hit.kind === 'rockwall') {
