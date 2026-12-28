@@ -12,9 +12,25 @@ import { EXPLOSIVE_BARREL } from './config';
 import type { Fx } from './fx';
 import { Puddles, type Puddle } from './water';
 import { mulberry32 } from './util';
+import type { WorldStyle } from './levelData';
+import { terrain, terrainHeight, applyTerrain, type Road } from './terrain';
+import { roadside, type Scenery, type SceneryEnv } from './scenery';
+import { Wreckage } from './wreckage';
+import { farDunes } from './farDunes';
+import { RockWall } from './rockWall';
+import { BlastDoor, DOOR_OFFSET_Z } from './blastDoor';
+import type { Corridor } from './corridor';
+import { LANE } from './mech';
+import type { Blocker } from './debris';
 
 /** height of a soldier's gun above the floor he stands on (world units), for line-of-fire checks from a bay */
 const SHOOTER_CHEST = 0.25;
+
+/** what the world keeps of one chunk of its length: the group of things in it and the lists the game works through */
+interface Chunk { group: THREE.Group; buildings: Building[]; props: Building[]; barrels: FireBarrel[]; explosives: ExplosiveBarrel[]; puddles: Puddle[]; scenery: Scenery[]; walls: RockWall[] }
+
+/** the dry-stone walls beside the walkway: where its edges lie (z), toward the camera and away from it (the walls stand a little out from there) */
+const WALL_NEAR = 6.4, WALL_FAR = -7.4;
 
 /** Distance haze: the ground and near rows fade to near-black, not green. */
 export const FOG_COLOR = 0x030d0b;
@@ -38,7 +54,7 @@ export class World {
   readonly group = new THREE.Group();
   private chunkSize = 120;
   private centerChunk = NaN;
-  private chunks = new Map<number, { group: THREE.Group; buildings: Building[]; props: Building[]; barrels: FireBarrel[]; explosives: ExplosiveBarrel[]; puddles: Puddle[] }>();
+  private chunks = new Map<number, Chunk>();
   private fireLights: FireLights;
   /** hot coals from shot barrels */
   readonly coals: Coals;
@@ -54,25 +70,51 @@ export class World {
   private takeSeq = 0;
   private fireSpot = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, private debris: Debris, private dust: Dust) {
+  private readonly groundMaterial: THREE.MeshStandardMaterial;
+  /** the parts of broken roadside props, flying and settling */
+  private readonly wreck: Wreckage;
+  readonly sceneryEnv: SceneryEnv;
+  /** the roadside prop hit by the last raycastScenery() */
+  hitScenery: Scenery | null = null;
+  /** the bunker's blast doors, once their chunk has been built (they keep their state when it is unloaded and built again) */
+  door: BlastDoor | null = null;
+  /** the screen shakes for something big at x (set by the game) */
+  shake: (x: number, amount: number) => void = () => {};
+  private readonly wallB = new THREE.Vector3();
+  /** the far dunes' surface: lit like the rest, coloured by vertex */
+  private readonly farDuneMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0 });
+
+  /** @param style what the world is made of: the ruined city, or open desert (no buildings: far dunes on the horizon) */
+  constructor(scene: THREE.Scene, private debris: Debris, private dust: Dust, private readonly style: WorldStyle = 'city', road: Road | null = null) {
     scene.fog = new THREE.Fog(FOG_COLOR, 28, 62);
+    terrain.on = style === 'desert';
+    terrain.road = style === 'desert' ? road : null;
+    if (style === 'desert') {
+      // the mech and the vehicles keep to a walkway between two low walls; the infantry may also stand outside them, behind them
+      Object.assign(LANE, { zMin: -3.2, zMax: 2.6, soldierZMin: -10.2, soldierZMax: 9.6, wallBands: [[6.2, 7.7], [-8.7, -7.1]] });
+    }
+    this.wreck = new Wreckage(scene);
+    this.sceneryEnv = { wreck: this.wreck, dust, fx: () => this.fx! };
 
     // textured ground: dirt, rubble and debris, with a normal map from the same height field
-    const tex = makeGroundTextures();
+    const tex = makeGroundTextures(7, style === 'desert' ? 'sand' : 'ruins');
     const GW = 4000, GD = 260;
     for (const t of [tex.albedo, tex.normal]) {
       t.repeat.set(GW / GROUND_TILE, GD / GROUND_TILE);
       t.anisotropy = 8;
     }
     this.groundMaps = [tex.albedo, tex.normal];
-    const groundMaterial = new THREE.MeshStandardMaterial({ map: tex.albedo, normalMap: tex.normal, normalScale: new THREE.Vector2(1.6, 1.6), roughness: 0.95, metalness: 0 });
+    const groundMaterial = this.groundMaterial = new THREE.MeshStandardMaterial({ map: tex.albedo, normalMap: tex.normal, normalScale: new THREE.Vector2(1.6, 1.6), roughness: 0.95, metalness: 0 });
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(GW, GD), groundMaterial);
     ground.rotation.x = -Math.PI / 2;
     ground.position.z = -80;
     ground.receiveShadow = true;
-    this.group.add(ground);
+    if (style !== 'desert') this.group.add(ground);       // the desert's ground is cut into chunks and follows the terrain: see buildDesertChunk
     this.craters = new Craters(scene, tex);     // not in `group`: its meshes follow the camera
     this.craters.cutHoles(groundMaterial);
+    if (terrain.on) applyTerrain(groundMaterial);
+    groundMaterial.userData.shared = true;
+    this.farDuneMaterial.userData.shared = true;
 
     this.fireLights = new FireLights(scene, 3);
     this.coals = new Coals(scene);
@@ -81,7 +123,66 @@ export class World {
     scene.add(this.group);
   }
 
-  private buildChunk(index: number): { group: THREE.Group; buildings: Building[]; props: Building[]; barrels: FireBarrel[]; explosives: ExplosiveBarrel[]; puddles: Puddle[] } {
+  /** what the ground colour is multiplied by: a bright scene lifts the dark texture */
+  setGroundTint(c: THREE.Color): void { this.groundMaterial.color.copy(c); }
+
+  /** One chunk's piece of the ground, as fine a mesh as the dunes need; mapped exactly as the flat ground plane is, so craters and textures match. */
+  private groundChunk(x0: number): THREE.Mesh {
+    const GW = 4000, GD = 260, GZ = -80;
+    const geo = new THREE.PlaneGeometry(this.chunkSize, GD, 60, 64).rotateX(-Math.PI / 2).translate(x0 + this.chunkSize / 2, 0, GZ);
+    const p = geo.attributes.position, uv = geo.attributes.uv;
+    for (let i = 0; i < p.count; i++) uv.setXY(i, p.getX(i) / GW + 0.5, -(p.getZ(i) - GZ) / GD + 0.5);
+    const mesh = new THREE.Mesh(geo, this.groundMaterial);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;                // the shader lifts the vertices: the flat bounds would be wrong
+    return mesh;
+  }
+
+  /** The desert: no buildings, the ground, and the dune sea behind it that runs out to the haze. */
+  private buildDesertChunk(index: number): Chunk {
+    const g = new THREE.Group();
+    const x0 = index * this.chunkSize;
+    g.add(this.groundChunk(x0));
+    g.add(farDunes(x0, this.chunkSize, this.farDuneMaterial));
+    const chunk: Chunk = { group: g, buildings: [], props: [], barrels: [], explosives: [], puddles: [], scenery: [], walls: [] };
+    // a dry-stone wall along each side of the mech's walkway (the near one toward the camera, the mech's left; the far one, its right), leaving the bunker door clear
+    const wx0 = Math.max(x0, (terrain.road?.doorX ?? -Infinity) + 16);
+    if (wx0 < x0 + this.chunkSize - 2) {
+      for (const [side, z, outward] of [[0, WALL_NEAR, 1], [1, WALL_FAR, -1]] as const) {
+        const wall = new RockWall(wx0, x0 + this.chunkSize, z, outward, side, this.debris, this.dust);
+        g.add(wall.mesh);
+        chunk.walls.push(wall);
+      }
+    }
+    const r = terrain.road;
+    if (r && r.doorX >= x0 && r.doorX < x0 + this.chunkSize) {
+      // the bunker's blast doors, at the end of the street, facing the mech as he comes (he walks left, so they face right)
+      if (!this.door) {
+        this.door = new BlastDoor({
+          wreck: this.wreck, dust: this.dust, debris: this.debris, fx: () => this.fx!,
+          blast: (at, radius, scale) => this.explosions?.wreckBlast(at, radius, scale),
+          shake: (x, amount) => this.shake(x, amount),
+        });
+        this.door.place(r.doorX, terrainHeight(r.doorX, r.zc + DOOR_OFFSET_Z), r.zc + DOOR_OFFSET_Z);        // a little toward the back, so more of it shows
+      }
+      g.add(this.door.group);
+    }
+    if (r) {
+      // the military roadside to the bunker door
+      const side = roadside(x0, x0 + this.chunkSize, { doorX: r.doorX, zc: r.zc, halfWidth: r.halfWidth, reach: r.to - 6 }, this.sceneryEnv);
+      for (const s of side.scenery) { g.add(s.group); chunk.scenery.push(s); }
+      let k = 0;
+      for (const p of side.drums) {
+        const barrel = new ExplosiveBarrel(p.setY(terrainHeight(p.x, p.z)), null, k++ % 2 ? 'crate' : 'drum');
+        g.add(barrel.group);
+        chunk.explosives.push(barrel);
+      }
+    }
+    return chunk;
+  }
+
+  private buildChunk(index: number): Chunk {
+    if (this.style === 'desert') return this.buildDesertChunk(index);
     const rng = mulberry32(index * 7919 + 13);
     const g = new THREE.Group();
     const buildings: Building[] = [];
@@ -138,12 +239,12 @@ export class World {
         const pos = street ? b.streetSpot(brng) : b.bayFloorSpots(1, brng)[0];
         // it must stand on a floor that is really there
         if (!pos || (!street && b.floorTop(pos.x, pos.z, pos.y + 0.05) < pos.y - 0.01)) continue;
-        const barrel = new ExplosiveBarrel(pos, street ? null : b);
+        const barrel = new ExplosiveBarrel(pos, street ? null : b, brng() < 0.35 ? 'crate' : 'drum');
         g.add(barrel.group);
         explosives.push(barrel);
       }
     }
-    return { group: g, buildings, props, barrels, explosives, puddles: water.list };
+    return { group: g, buildings, props, barrels, explosives, puddles: water.list, scenery: [], walls: [] };
   }
 
   /** Visit every destructible building whose x-range overlaps [minX, maxX]. */
@@ -163,11 +264,11 @@ export class World {
         if (h > best) best = h;
       }
     }
-    return best > 0 ? best : this.craters.heightAt(x, z);
+    return best > 0 ? best : this.groundHeight(x, z);
   }
 
-  /** the bare ground's height at (x, z): 0, or the crater's floor or lip */
-  groundHeight(x: number, z: number): number { return this.craters.heightAt(x, z); }
+  /** the bare ground's height at (x, z): the dunes' (0 in the city), plus the crater's floor or lip if there is one */
+  groundHeight(x: number, z: number): number { return (this.corridor?.floorAt(x, z) ?? terrainHeight(x, z)) + this.craters.heightAt(x, z); }
 
   /** Is the point inside any intact building member? */
   solidAt(x: number, y: number, z: number): boolean {
@@ -229,6 +330,95 @@ export class World {
       }
     }
     return best;
+  }
+
+  /** Nearest roadside prop along a ray (distance t, point in out). */
+  raycastScenery(ray: THREE.Ray, out: THREE.Vector3): number {
+    let best = Infinity;
+    const p = new THREE.Vector3();
+    this.hitScenery = null;
+    for (const c of this.chunks.values()) {
+      for (const s of c.scenery) {
+        const t = s.raycast(ray, p);
+        if (t < best) { best = t; out.copy(p); this.hitScenery = s; }
+      }
+    }
+    return best;
+  }
+
+  // ---- the dry-stone walls
+
+  /** Does the segment a -> b cross a wall? (the line of fire, for bullets and for the infantry's eyes) */
+  wallSegmentHit(a: THREE.Vector3, b: THREE.Vector3, out: THREE.Vector3): boolean {
+    for (const c of this.chunks.values()) for (const w of c.walls) if (w.segmentHit(a, b, out)) return true;
+    return false;
+  }
+
+  /** Nearest wall stone along a ray (distance t, point in out). */
+  raycastWalls(ray: THREE.Ray, out: THREE.Vector3): number {
+    this.wallB.copy(ray.direction).multiplyScalar(80).add(ray.origin);
+    return this.wallSegmentHit(ray.origin, this.wallB, out) ? out.distanceTo(ray.origin) : Infinity;
+  }
+
+  /** the wall posts near (x, z), added to a list of blockers from index n (see RockWall.blockers); returns the new count. `sideZ`: only those a soldier at that z can shelter behind */
+  wallBlockers(x: number, z: number, radius: number, out: Blocker[], n: number, sideZ?: number): number {
+    for (const c of this.chunks.values()) for (const w of c.walls) n = w.blockers(x, z, radius, out, n, sideZ);
+    return n;
+  }
+
+  /** A blast at `at` reaching `radius` breaches the walls in it. */
+  blastWalls(at: THREE.Vector3, radius: number): void {
+    for (const c of this.chunks.values()) for (const w of c.walls) w.damage(at, radius, 120);
+  }
+
+  /** A bullet into a wall: the stones round the hit take a point each (four dislodge one). */
+  damageWalls(at: THREE.Vector3, amount: number): void {
+    for (const c of this.chunks.values()) for (const w of c.walls) w.damage(at, 0.4, amount);
+  }
+
+  /** The mech wading through a wall: whatever one of its feet or knees touches is shoved off in a moment or two. */
+  crushWalls(colliders: { pos: THREE.Vector3; r: number }[], dt: number): void {
+    for (const c of this.chunks.values()) for (const w of c.walls) for (const k of colliders) w.damage(k.pos, k.r + 0.08, 9 * dt, true);
+  }
+
+  /** Where a ray meets the blast doors (distance, point in out), or Infinity. */
+  raycastDoor(ray: THREE.Ray, out: THREE.Vector3): number { return this.door ? this.door.raycast(ray, out) : Infinity; }
+
+  /** the hall behind the doors (set by the game): its lamps can be shot out */
+  corridor: Corridor | null = null;
+  /**
+   * Inside the hall a shot that meets nothing goes into the void, and the aim settles on this depth (the mech's own): set while the mech is
+   * in the hall, null elsewhere (where the backdrop behind the city catches it).
+   */
+  voidZ: number | null = null;
+  raycastHall(ray: THREE.Ray, out: THREE.Vector3): number { return this.corridor ? this.corridor.raycastShell(ray, out) : Infinity; }
+  raycastLamps(ray: THREE.Ray, out: THREE.Vector3): number { return this.corridor ? this.corridor.raycast(ray, out) : Infinity; }
+
+  /** A bullet into the doors. */
+  damageDoor(amount: number, at: THREE.Vector3): void { this.door?.damage(amount, at); }
+
+  /** A blast at `at` reaching `radius`: the blast doors take their share. */
+  blastDoor(at: THREE.Vector3, radius: number): void { this.door?.blast(at, radius); }
+
+  /** A blast at `at` reaching `radius`: every roadside prop inside it takes punishment, the nearer ones more. */
+  blastScenery(at: THREE.Vector3, radius: number): void {
+    for (const c of this.chunks.values()) {
+      for (const s of c.scenery) {
+        if (s.gone) continue;
+        const d = s.distanceTo(at);
+        if (d <= radius) s.damage(120 * (1 - d / radius), at);
+      }
+    }
+  }
+
+  /** The mech walking through roadside props: whatever one of its feet or knees touches takes `dt` seconds of a heavy shove. */
+  crushScenery(colliders: { pos: THREE.Vector3; r: number }[], dt: number): void {
+    for (const c of this.chunks.values()) {
+      for (const s of c.scenery) {
+        if (s.gone) continue;
+        for (const k of colliders) if (s.distanceTo(k.pos) < k.r) { s.damage(40 * dt, k.pos); break; }
+      }
+    }
   }
 
   /** A blast at `at` reaching `radius`: every explosive barrel inside it goes up, the nearer ones sooner. */
@@ -303,11 +493,15 @@ export class World {
     for (const [i, c] of this.chunks) {
       if (!inRange(i)) {
         this.group.remove(c.group);
+        if (this.door) c.group.remove(this.door.group);                  // the doors outlast their chunk
         c.buildings.forEach((b) => b.dispose());
         c.props.forEach((b) => b.dispose());
+        c.walls.forEach((x) => x.dispose());
         c.group.traverse((o) => {
           if (o instanceof THREE.Mesh && !(o instanceof THREE.InstancedMesh)) {
-            o.geometry.dispose(); (o.material as THREE.Material).dispose();
+            o.geometry.dispose();
+            const m = o.material as THREE.Material;
+            if (!m.userData.shared) m.dispose();
           }
         });
         this.chunks.delete(i);
@@ -344,14 +538,19 @@ export class World {
         const near = Math.abs(e.group.position.x - cameraX) < 40;
         e.group.visible = near;
         if (!near && !e.lit) continue;
-        if (e.step(dt, (x, y, z) => this.surfaceTop(x, z, y)) === 'boom') this.explosions?.barrelBlast(e.blastPoint);
+        const event = e.step(dt, (x, y, z) => this.surfaceTop(x, z, y));
+        if (event === 'boom') this.explosions?.barrelBlast(e.blastPoint);
+        else if (event === 'pop') this.explosions?.ammoPop(e.blastPoint);
       }
     }
     this.craters.update(dt);
+    this.wreck.update(dt);
+    this.door?.update(dt);
     this.fireLights.update(dt, live, cameraX);
     this.coals.update(dt);
-    // the ground plane follows the camera, so scroll its texture the other way to keep it fixed in the world
-    for (const t of this.groundMaps) t.offset.x = cameraX / GROUND_TILE;
+    // the city's ground plane follows the camera, so scroll its texture the other way to keep it fixed in the world (the desert's ground
+    // is cut into chunks that stand in the world, so its texture is already fixed: scrolling it would slide the sand over the dunes)
+    if (this.style !== 'desert') for (const t of this.groundMaps) t.offset.x = cameraX / GROUND_TILE;
     for (const o of this.group.children) if (o instanceof THREE.Mesh) o.position.x = cameraX;
   }
 }

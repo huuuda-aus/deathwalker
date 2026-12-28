@@ -82,6 +82,10 @@ export const sfx = {
     else if (Math.random() < SCREAM_CHANCE) audio.play('soldierScream', { x });
   },
 
+  /** a machine shorting out: the big crack and buzz, and the small crackle of an arc */
+  electricBlast(at: THREE.Vector3): void { audio.play('electricBlast', { x: at.x }); },
+  electricArc(at: THREE.Vector3): void { audio.play('electricArc', { x: at.x }); },
+
   /** anything blowing up, by how big the blast is */
   explosion(at: THREE.Vector3, radius: number): void {
     const id: SoundId = radius < SMALL_BLAST ? 'explosionSmall' : radius < MEDIUM_BLAST ? 'explosionMedium' : 'explosionHuge';

@@ -2,20 +2,31 @@ import * as THREE from 'three';
 import type { Collider } from './debris';
 import { flameTexture, glowTexture } from './fireTextures';
 import { sfx } from './sfx';
+import { wornGunmetal } from './mechSkin';
 
-/** the mech's main colour: gunmetal */
-const METAL = new THREE.MeshStandardMaterial({ color: 0x59616b, roughness: 0.32, metalness: 0.75 });
-const DARK = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.45, metalness: 0.5 });
+/** the mech's skin: battle-scarred gunmetal (scratched, chipped, sooted; see mechSkin.ts), on the armour and, darker, on the joints and guts */
+const SKIN = wornGunmetal();
+const METAL = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.85, roughness: 1, ...SKIN, bumpScale: 1.2 });
+const DARK = new THREE.MeshStandardMaterial({ color: 0x3a3c40, metalness: 0.6, roughness: 1, ...SKIN, bumpScale: 0.8 });
 const GLOW = new THREE.MeshStandardMaterial({ color: 0xffa040, emissive: 0xff7a00, emissiveIntensity: 2 });
 
-export function setMechEnvironment(env: THREE.Texture): void {
-  for (const [m, k] of [[METAL, 0.45], [DARK, 0.12]] as const) { m.envMap = env; m.envMapIntensity = k; m.needsUpdate = true; }
-}
+/** the mech's metals and how strongly each reflects its surroundings (see Reflections in mechSkin.ts) */
+export const MECH_REFLECTIVE = [{ mat: METAL, k: 1.0 }, { mat: DARK, k: 0.35 }];
 
 /** Uniform scale of the whole mech model (model is authored ~4 units tall). */
 export const MECH_SCALE = 0.5;
-/** Walkable depth range (world z). Front-row buildings stand behind ZMIN. */
-export const LANE = { zMin: -3.5, zMax: 4.5 };
+/**
+ * Walkable depth range (world z) of the mech and the vehicles (zMin/zMax), and of the infantry (soldierZMin/soldierZMax): the same in the
+ * city; in the desert the walkway is bounded by low stone walls and the infantry may also stand outside them, behind them (see rockWall.ts).
+ * Front-row buildings stand behind ZMIN.
+ */
+export const LANE = { zMin: -3.5, zMax: 4.5, soldierZMin: -3.5, soldierZMax: 4.5, wallBands: [] as [number, number][] };
+
+/** a z to stand at, moved out of the stone walls' bands (where the walls may stand) to the nearer side of it */
+export function clearOfWalls(z: number): number {
+  for (const [a, b] of LANE.wallBands) if (z > a && z < b) return z > (a + b) / 2 ? b + 0.1 : a - 0.1;
+  return z;
+}
 /** Distance of reticle from the cockpit pivot (along x) below which the guns can't fire. */
 const MIN_AIM_DX = 1.0 * MECH_SCALE;
 
@@ -97,6 +108,10 @@ export class Mech {
   firing = false;
   /** set by the game: a foot has come down; called for the toe and the heel with the world position under each and the strength 0..1 (dust, a small jolt) */
   onStep: ((at: THREE.Vector3, strength: number) => void) | null = null;
+  /** set by the game: a foot has come down, once per step: under the middle of the sole (world), which way the foot points (0 = toe to the left), the strength 0..1 (a footprint, a cloud of dust) */
+  onPrint: ((at: THREE.Vector3, yaw: number, strength: number) => void) | null = null;
+  /** set by the game: the height of the ground at a world (x, z); the feet follow it up and down the dunes */
+  ground: ((x: number, z: number) => number) | null = null;
   private flames: Flame[] = [];
   /** the cockpit pod with its guns (it turns to face the reticle) */
   get cockpitModel(): THREE.Object3D { return this.cockpit; }
@@ -109,6 +124,8 @@ export class Mech {
   /** which way the lower half faces: 0 = left (-x), PI/2 = toward the camera, PI = right */
   private bodyYaw = 0;
   private idleTime = 0;
+  private tmpW = new THREE.Vector3();
+  private tmpX = new THREE.Vector3();
   private cockpit = new THREE.Group();
   private legs: Leg[] = [];
   /** gait cycles completed (fractional) */
@@ -193,11 +210,15 @@ export class Mech {
       toneMapped: false, color: new THREE.Color(3, 2, 1),
     }));
     root.add(glow);
+    // the light is not in the flame's (hidden) group but beside it, always there and only dark between bursts: a light that comes and goes
+    // changes how many lights the scene has, and every lit material in it would rebuild its shader (a freeze at the first shot)
     const light = new THREE.PointLight(0xff9a3c, 0, 9, 2);
-    root.add(light);
-    muzzle.add(root);
+    muzzle.add(root, light);
     return { root, planes, glow, light };
   }
+
+  /** show the muzzle flames (or hide them again) whether firing or not: so their shaders can be compiled before the first shot */
+  showFlames(on: boolean): void { for (const f of this.flames) f.root.visible = on; }
 
   /** Fast, random flicker while firing: length, width, brightness and the odd dropout change every frame. */
   private updateFlames(): void {
@@ -318,6 +339,7 @@ export class Mech {
     this.pelvis.position.y = PELVIS_Y - bob + this.settle;
     const hipHeight = this.pelvis.position.y - HIP_DROP - ANKLE_H;
 
+    this.root.updateMatrixWorld(true);
     for (const leg of this.legs) {
       const u = this.cycle + leg.offset;
       // forward the foot lands as the cycle comes round to 0; played in reverse, as it comes back down to the end of its stance
@@ -333,6 +355,7 @@ export class Mech {
           this.root.updateMatrixWorld(true);
           for (const x of [-1.0, 0.6]) this.onStep(leg.foot.localToWorld(this.tmpV.set(x, -ANKLE_H, 0)), amp);
         }
+        this.onPrint?.(leg.foot.localToWorld(this.tmpV.set(-0.3, -ANKLE_H, 0)), this.bodyYaw, amp);
       }
       leg.prevU = u;
       const p = (((u % 1) + 1) % 1);
@@ -345,7 +368,20 @@ export class Mech {
         fx = STEP - 2 * STEP * v * v * (3 - 2 * v);
         lift = Math.sin(Math.PI * v) * LIFT;
       }
-      this.solveLeg(leg, fx * amp, -hipHeight + lift * amp);
+      // the sole lands on the ground where it is (up or down the slope from the body), tilted to lie on it
+      let rise = 0, tilt = 0;
+      if (this.ground) {
+        const e = 0.3;
+        const foot = this.lower.localToWorld(this.tmpV.set(fx * amp, 0, leg.hip.position.z));
+        const ahead = this.lower.localToWorld(this.tmpW.set(fx * amp + e, 0, leg.hip.position.z));
+        const behind = this.lower.localToWorld(this.tmpX.set(fx * amp - e, 0, leg.hip.position.z));
+        const h = this.ground(foot.x, foot.z);
+        rise = THREE.MathUtils.clamp((h - this.root.position.y) / MECH_SCALE, -1.4, 1.4);
+        const along = (this.ground(ahead.x, ahead.z) - this.ground(behind.x, behind.z)) / (2 * e);   // ground rise per world unit along the foot's +x
+        tilt = Math.atan(THREE.MathUtils.clamp(along, -1, 1)) * (1 - Math.min(1, lift / (LIFT * 0.5)));
+      }
+      this.solveLeg(leg, fx * amp, -hipHeight + lift * amp + rise);
+      leg.foot.rotation.z += tilt;
     }
 
     // Cockpit aim. Forward is -x; yaw turns toward +z (camera), pitch lifts the guns.

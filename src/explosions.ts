@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { terrainHeight } from './terrain';
 import type { Fx } from './fx';
 import type { Dust } from './dust';
 import type { World } from './world';
@@ -43,7 +44,7 @@ export class Explosions {
     const { fx, dust, world, debris } = this.deps;
     this.blasts.spawn(at, radius);
     // a blast at ground level (not on a roof or in the air) scorches the ground
-    if (scorch && at.y < radius * 0.9 + 0.5 && world.surfaceTop(at.x, at.z, at.y + 0.2) < 0.25) {
+    if (scorch && at.y - terrainHeight(at.x, at.z) < radius * 0.9 + 0.5 && world.surfaceTop(at.x, at.z, at.y + 0.2) - terrainHeight(at.x, at.z) < 0.25) {
       world.craters.stamp(at.x, at.z, Math.max(CRATER.scorchMin, radius * CRATER.scorchPerRadius));
     }
     sfx.explosion(at, radius);
@@ -60,6 +61,10 @@ export class Explosions {
     }
     // anything explosive caught in it goes up a beat later
     world.igniteBarrels(at, radius);
+    world.blastScenery(at, radius);
+    world.blastWalls(at, radius);
+    world.blastDoor(at, radius);
+    world.corridor?.blast(at, radius);
     // the shockwave shoves rubble outwards, and the ground throws up clods
     debris.blast(at, radius * SHOCK_REACH, SHOCK_SPEED * Math.sqrt(scale) * shock);
     const floor = (x: number, z: number, y: number): number => world.surfaceTop(x, z, y);
@@ -84,6 +89,15 @@ export class Explosions {
     for (let i = 0; i < BARREL.buildingPasses; i++) {
       this.deps.world.forEachBuilding(at.x - R, at.x + R, (b) => b.damage(at.x, at.y, at.z, R));
     }
+  }
+
+  /** A round cooking off in a burning ammunition crate: a flash, a spit of sparks and a crack. */
+  ammoPop(at: THREE.Vector3): void {
+    const { fx } = this.deps;
+    fx.sparks(at, 8, 5, [0xffd080, 0xffa040, 0xffffff]);
+    fx.burst(at, 3, 3, [0xffd080, 0xff7020], true, 0.5);
+    fx.muzzleFlash(at);
+    sfx.impact('metal', at);
   }
 
   update(dt: number): void { this.blasts.update(dt); }

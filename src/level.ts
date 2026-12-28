@@ -1,4 +1,5 @@
 import { LEVEL, type SceneDef } from './levelData';
+import { DEBUG } from './config';
 
 /** Camera distance from the gameplay plane (z = 0). */
 export const CAM_DIST = 24;
@@ -21,13 +22,22 @@ const DEBUG_SKIP_SCENES: number = 0;
 /** The first scene begins this far into the first screen. */
 const FIRST_SCENE_START = 0.5;
 
-export { LEVEL, type SceneDef, type SpawnEvent, type BossDef } from './levelData';
+export { LEVEL, LEVELS, LEVEL_NO, type SceneDef, type SpawnEvent, type BossDef } from './levelData';
 
 /** Progress (screens) at which each scene's view first locks in. Scenes are contiguous. */
 const SCENE_START: number[] = LEVEL.reduce<number[]>(
   (acc, _def, i) => { acc.push(i === 0 ? FIRST_SCENE_START : acc[i - 1] + LEVEL[i - 1].widthScreens); return acc; },
   [],
 );
+
+/** where the camera comes to rest at the end of the level (x of the middle of the view) */
+export function endCamX(): number {
+  const last = LEVEL.length - 1;
+  return camXAt(SCENE_START[last] + LEVEL[last].widthScreens - 1);
+}
+
+/** x of the end of the road at the end of the level: just inside the left edge of the view the camera ends on */
+export function endDoorX(): number { return endCamX() - SCREEN_W / 2 + 4; }
 
 export type Phase = 'entering' | 'active' | 'cleared' | 'complete';
 export type LevelEvent = 'cleared' | 'arrived' | 'complete' | null;
@@ -58,6 +68,8 @@ export class LevelRunner {
   bossDown = false;
   /** which of the scene's events have gone (by index into `scene.events`) */
   readonly fired = new Set<number>();
+  /** (the doors are down) the camera may follow the mech past the end of the last scene */
+  free = false;
   camX = START_CAM_X;
   /** signed camera velocity (negative = advancing left) */
   camVel = 0;
@@ -96,9 +108,12 @@ export class LevelRunner {
       this.camX = Math.max(max, this.camX - RAIL_SPEED * dt);
       if (this.camX <= max) { this.camX = max; this.phase = 'active'; event = 'arrived'; }
     } else if (this.phase === 'active') {
-      const { min, max } = this.range(this.index);
+      const { min: lo, max } = this.range(this.index);
+      const min = this.free ? -Infinity : lo;
       this.camX += (Math.min(max, Math.max(min, follow)) - this.camX) * Math.min(1, dt * 4);
-      if (this.scene.boss ? this.bossDown : this.kills >= this.scene.spawnBudget) {
+      // (testing, DEBUG.noResistance: every scene but the last is cleared at once, and the last never is)
+      const cleared = DEBUG.noResistance ? this.index < LEVEL.length - 1 : this.scene.boss ? this.bossDown : this.kills >= this.scene.spawnBudget;
+      if (cleared) {
         this.phase = this.index === LEVEL.length - 1 ? 'complete' : 'cleared';
         event = this.phase === 'complete' ? 'complete' : 'cleared';
       }

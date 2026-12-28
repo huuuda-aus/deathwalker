@@ -5,8 +5,9 @@ import { castRay, newHit } from './targeting';
 import type { World } from './world';
 import type { Debris } from './debris';
 import type { Dust } from './dust';
-import { WEAPON } from './config';
+import { WEAPON, BLAST_DOOR } from './config';
 import { sfx } from './sfx';
+import { terrain } from './terrain';
 
 /** Everything a shot can hit or leave marks on. */
 export interface WeaponDeps {
@@ -26,6 +27,11 @@ const PUSH = new THREE.Vector3();
 const KILL_PUSH = WEAPON.killPush;
 /** wet earth, dark to light */
 const MUD = [0x3a2c1e, 0x4a3a28, 0x5c4630, 0x6b5a45];
+/** chips off a dry-stone wall */
+const STONE_CHIPS = [0x8a7a66, 0x9c8a70, 0x7a6a58, 0xa89478];
+/** the desert's sand, light to dark */
+const SAND = [0xe5bd86, 0xd7a76a, 0xc4905a, 0xb07c48];
+const GEYSER_VEL = new THREE.Vector3();
 /** chips knocked off a wall, concrete grey */
 const CHIPS = [0x8a8f96, 0x6b7077, 0x4a4f55, 0xa8adb2];
 /** how many times the sparks of an enemy's impact are multiplied: every hit throws sparks and a spray of chips in the same colours */
@@ -110,6 +116,39 @@ export class Weapon {
       }
     }
     // rubble is cover: if a chunk lies on the line from the gun to the target, the bullet hits that instead
+    // a wall of stones between the gun and what it is aimed at takes the bullet instead
+    if (hit.kind !== 'rockwall' && world.wallSegmentHit(muzzle, hit.point, this.cover)) { hit.kind = 'rockwall'; hit.point.copy(this.cover); hit.enemy = undefined; hit.building = undefined; hit.barrel = undefined; hit.explosive = undefined; hit.scenery = undefined; }
+    if (hit.kind === 'void') return;          // into the dark: nothing to hit, nothing to see
+    if (hit.kind === 'door') {
+      // a vault door: sparks, a ricochet's whine, and a scratch
+      fx.sparks(hit.point, 8, 3.5, [0xffd080, 0xffffff]);
+      sfx.impact('metal', hit.point);
+      world.damageDoor(BLAST_DOOR.bulletDamage, hit.point);
+      return;
+    }
+    if (hit.kind === 'hall') {
+      // concrete and steel: sparks, chips of plaster, a ring of dust
+      fx.sparks(hit.point, 8, 3.2, [0xffd080, 0xffffff]);
+      fx.burst(hit.point, 6, 2, STONE_CHIPS, true, 0.5);
+      if (Math.random() < 0.5) dust.puff(hit.point, 1, 0.1, 0.5);
+      sfx.impact('rubble', hit.point);
+      return;
+    }
+    if (hit.kind === 'lamp') {
+      // a lamp bursts (the corridor throws the glass) in a shower of sparks, or a bare fixture rings and swings
+      const what = world.corridor?.hitLamp(this.dir.subVectors(hit.point, muzzle).normalize());
+      if (what === 'shatter') fx.sparks(hit.point, 18, 4, [0xffffff, 0xcfe4ff, 0xffd080]);
+      else if (what === 'clang') fx.sparks(hit.point, 5, 3, [0xffd080, 0xffffff]);
+      if (what) sfx.impact('metal', hit.point);
+      return;
+    }
+    if (hit.kind === 'rockwall') {
+      fx.sparks(hit.point, 6, 3, [0xffd080, 0xffffff]);
+      fx.burst(hit.point, 8, 2.2, STONE_CHIPS, true, 0.6);
+      sfx.impact('rubble', hit.point);
+      world.damageWalls(hit.point, DAMAGE);
+      return;
+    }
     if (debris.segmentHit(muzzle, hit.point, this.cover)) {
       fx.sparks(this.cover, 5, 3, [0xffd080, 0xffffff]);
       fx.burst(this.cover, 6, 2.4, CHIPS, true, 0.6);
@@ -130,6 +169,14 @@ export class Weapon {
       sfx.impact('metal', hit.point);
       return;
     }
+    if (hit.kind === 'prop' && hit.scenery) {
+      // a fence, a sign, a roadblock: it takes the hit (a bullet does little to concrete, but it chips)
+      fx.sparks(hit.point, 5, 3, [0xffd080, 0xffffff]);
+      fx.burst(hit.point, 5, 2.4, CHIPS, true, 0.6);
+      sfx.impact('metal', hit.point);
+      hit.scenery.damage(DAMAGE, this.dir.subVectors(hit.point, muzzle).normalize().multiplyScalar(-1).add(hit.point));
+      return;
+    }
     if (hit.kind === 'enemy' && hit.enemy) {
       const { colors, sparks, embers } = hit.enemy.impact;
       fx.sparks(hit.point, sparks * HIT_SPARKS, 2.5 + 0.4 * sparks, colors);
@@ -146,9 +193,19 @@ export class Weapon {
     }
     if (hit.kind === 'ground') {
       // a spray of mud that falls back and splatters, now and then a spark off a stone, and some dust
-      fx.burst(hit.point, 20, 3.2, MUD, true, 0.8);
-      if (Math.random() < 0.5) fx.sparks(hit.point, 5, 3.5, [0xffd080, 0xffa040, 0xffffff]);
-      if (Math.random() < 0.7) dust.puff(hit.point, 2, 0.4, 0.8);
+      if (terrain.on) {
+        // loose sand: a tall, narrow spout of grains thrown well above the mech's own height, and a plume of dust climbing with it
+        fx.geyser(hit.point, 22, SAND, 0.5);
+        for (let i = 0; i < 4; i++) {
+          GEYSER_VEL.set((Math.random() - 0.5) * 0.3, 1.5 + Math.random() * 1.5, (Math.random() - 0.5) * 0.25);
+          dust.billow(hit.point, GEYSER_VEL, 0.06 + Math.random() * 0.06, 0.9 + Math.random() * 0.7, 1.5, 0, 0.45);
+        }
+        if (Math.random() < 0.3) fx.sparks(hit.point, 3, 3.5, [0xffd080, 0xffa040, 0xffffff]);
+      } else {
+        fx.burst(hit.point, 20, 3.2, MUD, true, 0.8);
+        if (Math.random() < 0.5) fx.sparks(hit.point, 5, 3.5, [0xffd080, 0xffa040, 0xffffff]);
+        if (Math.random() < 0.7) dust.puff(hit.point, 2, 0.1, 0.8);
+      }
       sfx.impact('ground', hit.point);
       return;
     }

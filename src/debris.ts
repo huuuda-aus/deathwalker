@@ -44,6 +44,8 @@ interface Chunk {
   floor: FloorFn | null;
   /** a visible model driven by this chunk's physics instead of an instanced shape (a wrecked vehicle section) */
   body?: THREE.Object3D;
+  /** a body that tumbles as it flies and rolls (a fallen lamp), instead of staying upright like a wreck */
+  tumble?: boolean;
   asleep: boolean;
   sleepT: number;
   awakeT: number;
@@ -113,7 +115,7 @@ export class Debris {
    * `size` stands in for it, and it is kept upright.
    * @param model its origin is the body's centre; position/rotation are overwritten every step
    */
-  spawnBody(model: THREE.Object3D, size: number, vel: THREE.Vector3, floor: FloorFn | null = null): void {
+  spawnBody(model: THREE.Object3D, size: number, vel: THREE.Vector3, floor: FloorFn | null = null, tumble = false): void {
     let slot: number;
     if (this.free.length > 0) slot = this.free.pop()!;
     else if (this.high < MAX_CHUNKS) slot = this.high++;
@@ -121,8 +123,9 @@ export class Debris {
     const c: Chunk = {
       slot, shape: -1, inst: -1, dims: new THREE.Vector3(1, 1, 1),
       pos: model.position.clone(), vel: vel.clone(), rot: model.rotation.clone(), angVel: new THREE.Vector3(),
-      size, r: size * 0.5, floor, body: model, asleep: false, sleepT: 0, awakeT: 0, key: 0,
+      size, r: size * 0.5, floor, body: model, tumble, asleep: false, sleepT: 0, awakeT: 0, key: 0,
     };
+    if (tumble) c.angVel.set((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 3, (Math.random() - 0.5) * 6);
     this.slots[slot] = c;
     this.awake.push(c);
     this.write(c);
@@ -306,7 +309,7 @@ export class Debris {
     const surface = this.surfaceUnder(c, c.pos.y - r);
     c.vel.y -= GRAVITY * dt;
     c.pos.addScaledVector(c.vel, dt);
-    if (c.body) { c.angVel.set(0, 0, 0); c.rot.x = c.rot.z = 0; }   // wrecks stay upright
+    if (c.body && !c.tumble) { c.angVel.set(0, 0, 0); c.rot.x = c.rot.z = 0; }   // wrecks stay upright
     c.rot.x += c.angVel.x * dt; c.rot.y += c.angVel.y * dt; c.rot.z += c.angVel.z * dt;
     let grounded = false;
 

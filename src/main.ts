@@ -2,7 +2,10 @@ import { Menu } from './menu';
 import { FamePanel } from './famePanel';
 import { hof } from './hallOfFame';
 import { settingsPanel } from './settingsPanel';
+import { CodePanel } from './codePanel';
 import { loadView } from './view';
+import { takeAutostart } from './levelSelect';
+import { audio } from './audio';
 import type { Game } from './game';
 
 /**
@@ -20,10 +23,14 @@ const GIVE_UP = 20000;
 
 loadView();
 const fame = new FamePanel(hof);
+const codePanel = new CodePanel(() => { game?.startPlaying(); });
 new Menu(
   () => { game?.startPlaying(); },
-  { fame: () => fame.open(), settings: () => settingsPanel.open() },
+  { fame: () => fame.open(), settings: () => settingsPanel.open(), code: () => codePanel.open() },
 );
+
+// the sound recordings start downloading and decoding at once, alongside the game's own code (the game picks the same load up)
+void audio.load();
 
 void (async () => {
   progress(0.08);
@@ -32,10 +39,14 @@ void (async () => {
   progress(0.4);
   await painted();
   game = new Game();
-  game.start();
+  progress(0.6);
+  await game.precompile();
   progress(0.75);
+  game.start();
   await Promise.race([game.ready, new Promise((done) => setTimeout(done, GIVE_UP))]);
   progress(1);
   game.show();
   document.body.classList.remove('booting');
+  // "next level" reloads the page and goes straight in
+  if (takeAutostart()) { document.body.classList.remove('menu'); game.startPlaying(); }
 })();

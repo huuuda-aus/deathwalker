@@ -27,6 +27,11 @@ export class Sky {
         uGlow: { value: new THREE.Color(GLOW_COLOR) },
         uFlash: { value: 0 },
         uBolt: { value: new THREE.Vector3(0, 1, 0) },
+        uDay: { value: 0 },
+        uSun: { value: new THREE.Vector3(0, 1, 0) },
+        uZenith: { value: new THREE.Color() },
+        uMid: { value: new THREE.Color() },
+        uSunCol: { value: new THREE.Color() },
       },
       vertexShader: /* glsl */ `
         varying vec2 vNdc;
@@ -43,6 +48,9 @@ export class Sky {
         uniform vec3 uFog, uGlow;
         uniform float uFlash;
         uniform vec3 uBolt;       // the direction of the lightning
+        uniform float uDay;       // 0 = the night sky, 1 = a day sky
+        uniform vec3 uSun;        // the direction of the sun
+        uniform vec3 uZenith, uMid, uSunCol;   // the day sky overhead and half way down, and the colour of the sun
 
         float hash(vec2 p) {
           p = fract(p * vec2(123.34, 456.21));
@@ -70,9 +78,26 @@ export class Sky {
           return step(0.9965, h) * smoothstep(0.35, 0.0, length(f)) * tw * (0.4 + 0.6 * fract(h * 91.7));
         }
 
+        // a desert evening: the haze at the horizon, dusty rose half way up, deep blue overhead, a few high streaks of cloud
+        // lit by the sun, and a wide red-gold glow round a sun that is low and large
+        vec3 daySky(vec3 dir, float e) {
+          vec3 horizon = uFog * 1.1;                                       // meets the distance haze
+          vec3 sky = mix(horizon, uMid, smoothstep(0.0, 0.2, e));
+          sky = mix(sky, uZenith, smoothstep(0.12, 0.85, e));
+          float s = max(dot(dir, uSun), 0.0);
+          float low = 1.0 - smoothstep(0.0, 0.55, e);
+          vec2 uv = dir.xz / max(e, 0.08) * vec2(0.25, 0.9) + vec2(uCamX * 0.0006 + uTime * 0.004, 0.0);
+          float streak = smoothstep(0.5, 0.85, fbm(uv * 2.0)) * smoothstep(0.04, 0.3, e) * 0.4;
+          sky = mix(sky, uSunCol * (0.55 + 0.9 * pow(s, 2.0)), streak);
+          sky += uSunCol * (pow(s, 3.0) * 0.32 * low + pow(s, 28.0) * 0.8 + pow(s, 300.0) * 1.2);
+          sky += uSunCol * vec3(1.0, 0.9, 0.7) * smoothstep(0.9988, 0.9995, s) * 10.0;       // the disc, bright enough to bloom
+          return sky;
+        }
+
         void main() {
           vec3 dir = normalize(uCamRot * vec3(vNdc.x * uTan.x, vNdc.y * uTan.y, -1.0));
           float e = dir.y; // elevation: 0 at the horizon, 1 straight up
+          if (uDay > 0.999) { gl_FragColor = vec4(e <= 0.0 ? uFog : daySky(dir, e), 1.0); return; }
 
           // --- sky gradient: deep blue overhead; the green glow sits a little above the horizon,
           // and everything below it sinks into black behind the dense skyline
@@ -117,7 +142,7 @@ export class Sky {
           cloud += vec3(0.55, 0.64, 0.95) * uFlash * (0.45 + 0.9 * lit + 2.0 * near) * (1.0 - 0.4 * dense);
           sky += vec3(0.10, 0.14, 0.30) * uFlash * (0.5 + 3.0 * near) * toBlack;
           vec3 col = mix(sky, cloud, alpha) + vec3(0.55, 0.65, 0.9) * s * (1.0 - alpha) * 0.5;
-          gl_FragColor = vec4(col, 1.0);
+          gl_FragColor = vec4(uDay > 0.001 ? mix(col, daySky(dir, e), uDay) : col, 1.0);
         }`,
     });
     this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.mat);
@@ -130,6 +155,15 @@ export class Sky {
   setFlash(flash: number, toward: THREE.Vector3): void {
     this.mat.uniforms.uFlash.value = flash;
     this.mat.uniforms.uBolt.value.copy(toward).normalize();
+  }
+
+  /** the look of the sky: how much of it is day (0..1), the direction of the sun (from the camera), the colour of the horizon haze, the sky overhead and half way down, and the sun's colour */
+  setLook(day: number, sunDir: THREE.Vector3, fog: THREE.Color, zenith: THREE.Color, mid: THREE.Color, sunColor: THREE.Color): void {
+    const u = this.mat.uniforms;
+    u.uDay.value = day;
+    u.uSun.value.copy(sunDir).normalize();
+    u.uFog.value.copy(fog);
+    u.uZenith.value.copy(zenith); u.uMid.value.copy(mid); u.uSunCol.value.copy(sunColor);
   }
 
   update(camera: THREE.PerspectiveCamera, seconds: number): void {

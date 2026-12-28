@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { Soldier, type Enemy, type SoldierEnv } from './enemies';
 import { MachineGunner } from './gunner';
 import { LauncherUnit } from './launcher';
+import { TurretUnit } from './turret';
+import { DOOR_OFFSET_Z, DOOR_W } from './blastDoor';
 import { ZeppelinUnit } from './zeppelin';
 import { Paratrooper, ParachuteTarget } from './paratrooper';
 import { CannonUnit } from './cannon';
@@ -21,9 +23,10 @@ import type { Dust } from './dust';
 import type { Fx } from './fx';
 import type { World } from './world';
 import type { Debris } from './debris';
-import { LANE, type Mech } from './mech';
-import { SPAWN, ENEMY_FIRE, CANNON, STOMP, STALL, BLAST, AIRCRAFT, SILO, LAUNCHER } from './config';
+import { LANE, clearOfWalls, type Mech } from './mech';
+import { DEBUG, SPAWN, ENEMY_FIRE, CANNON, STOMP, STALL, BLAST, AIRCRAFT, SILO, LAUNCHER } from './config';
 import { SCREEN_W, type LevelRunner } from './level';
+import { terrain, terrainHeight } from './terrain';
 
 const chest = new THREE.Vector3();
 const shotAt = new THREE.Vector3();
@@ -53,9 +56,25 @@ export interface EnemyDeps {
   shake: (x: number, amount: number) => void;
 }
 
+const UP = new THREE.Vector3(0, 1, 0);
+const slope = new THREE.Vector3();
+
+/** does this enemy walk or roll on the ground right now (so the dunes carry it up and down)? */
+function followsGround(e: Enemy): boolean {
+  if (!e.alive) return false;
+  if (e instanceof Soldier) return e.state === 'walk' || e.state === 'aim' || e.state === 'cooldown' || e.state === 'ride' || e.state === 'mounted';
+  return e instanceof TruckUnit || e instanceof CannonUnit || e instanceof LauncherUnit || e instanceof Horse;
+}
+
 export class EnemyManager {
   readonly list: Enemy[] = [];
+  /** how far the dunes have lifted each enemy that is on the ground (the enemy's own logic works on the flat: see `update`) */
+  private readonly lifted = new Map<Enemy, number>();
+  /** and how far it has been tipped to lie on the slope (vehicles; the inverse is kept so it can be taken off again) */
+  private readonly tilted = new Map<Enemy, THREE.Quaternion>();
   private spawnTimer = 1;
+  /** the bunker's turrets have been posted */
+  private guardsPosted = false;
   /** where the screen is, for the planes: camera x, and the height of the top of the view at the gameplay depth */
   private camX = 0;
   viewTop = 9;
@@ -116,6 +135,7 @@ export class EnemyManager {
     else if (e instanceof Horse) kind = 'horse';
     else if (e instanceof CannonUnit) kind = 'cannon';
     else if (e instanceof LauncherUnit) kind = 'launcher';
+    else if (e instanceof TurretUnit) kind = 'cannon';
     else if (e instanceof ZeppelinUnit) kind = 'zeppelin';
     else if (e instanceof TruckUnit) kind = 'truck';
     else if (e instanceof AircraftUnit) kind = 'aircraft';
@@ -124,6 +144,7 @@ export class EnemyManager {
   }
 
   reset(): void {
+    this.guardsPosted = false;
     for (const e of this.list) this.discard(e);
     this.list.length = 0;
     this.boss = null;
@@ -133,6 +154,49 @@ export class EnemyManager {
   /** the current scene is over: whoever is left runs away */
   retreatAll(): void {
     for (const e of this.list) if (e.alive) e.retreating = true;
+  }
+
+  /** A level that ends at a bunker has a double heavy machine-gun turret either side of the doors, from the start. */
+  private postGuards(): void {
+    this.guardsPosted = true;
+    const r = terrain.road;
+    if (!r || DEBUG.noTurrets) return;
+    const { scene, explosions, dust, debris } = this.deps;
+    const z0 = r.zc + DOOR_OFFSET_Z, x = r.doorX + 4.5;
+    for (const side of [-1, 1]) {
+      const z = z0 + side * (DOOR_W / 2 + 5.4);
+      const t = new TurretUnit(x, terrainHeight(x, z), z, { explosions, dust, debris });
+      scene.add(t.group);
+      this.list.push(t);
+    }
+  }
+
+  /** lift an enemy that is on the ground onto the dune under it, and lay a vehicle along the slope (or, if it has just left the ground, leave it where it is) */
+  private carryOnDunes(e: Enemy): void {
+    const was = this.lifted.get(e);
+    const p = e.group.position;
+    const follows = followsGround(e);
+    const vehicle = !(e instanceof Soldier) && !(e instanceof Horse);
+    if (!follows) {
+      if (was !== undefined) { p.y += was; this.lifted.delete(e); }     // it keeps the height it had; its own physics take over
+      const t = this.tilted.get(e);
+      if (t) { e.group.quaternion.premultiply(t.clone().invert()).normalize(); this.tilted.delete(e); }   // and the tilt it was laid at
+      return;
+    }
+    const to = terrainHeight(p.x, p.z);
+    // it was put back on the flat before its turn (so it gets the dune's height), or it is newly on the ground: spawned at 0, or just landed from a
+    // jump, which already stood it on the dune
+    if (was !== undefined || Math.abs(p.y - to) >= 0.06) p.y += to;
+    this.lifted.set(e, to);
+    if (vehicle) {
+      // lie along the ground: tip the up of the vehicle to the slope's normal (uphill, downhill, across)
+      const d = 0.4;
+      slope.set(-(terrainHeight(p.x + d, p.z) - terrainHeight(p.x - d, p.z)) / (2 * d), 1, -(terrainHeight(p.x, p.z + d) - terrainHeight(p.x, p.z - d)) / (2 * d)).normalize();
+      const q = (this.tilted.get(e) ?? new THREE.Quaternion()).setFromUnitVectors(UP, slope).invert();
+      // `tilted` keeps the inverse (what to take off before the vehicle's own turn); the tilt itself goes on now
+      this.tilted.set(e, q);
+      e.group.quaternion.premultiply(q.clone().invert()).normalize();
+    }
   }
 
   /** stragglers that fled the previous scene are gone by the time the next one starts */
@@ -192,6 +256,8 @@ export class EnemyManager {
   }
 
   private discard(e: Enemy): void {
+    this.lifted.delete(e);
+    this.tilted.delete(e);
     this.deps.scene.remove(e.group);
     e.dispose();
   }
@@ -229,7 +295,7 @@ export class EnemyManager {
     if (this.list.some((e) => e instanceof MachineGunner && e.alive && !e.retreating)) return false;
     const half = SCREEN_W / 2;
     for (let n = 0; n < count; n++) {
-      const g = new MachineGunner(camX - half - 3 - n * 2.2, LANE.zMin + Math.random() * (LANE.zMax - LANE.zMin), env);
+      const g = new MachineGunner(camX - half - 3 - n * 2.2, clearOfWalls(LANE.soldierZMin + Math.random() * (LANE.soldierZMax - LANE.soldierZMin)), env);
       scene.add(g.group);
       this.list.push(g);
       level.spawned++;
@@ -381,7 +447,9 @@ export class EnemyManager {
         s = new Soldier(bay.pos.x, bay.pos.z, env);
         s.perchAt(bay.pos, { ledgeZ: bay.ledgeZ, backZ: bay.backZ, floorTop: bay.floorTop, carrierAt: bay.carrierAt });
       } else {
-        s = new Soldier(camX - half - 3 - Math.random() * 8, LANE.zMin + Math.random() * (LANE.zMax - LANE.zMin), env);
+        s = new Soldier(camX - half - 3 - Math.random() * 8, clearOfWalls(LANE.soldierZMin + Math.random() * (LANE.soldierZMax - LANE.soldierZMin)), env);
+        // an infantryman who comes in outside the dry-stone walls (beyond the walkway, on either side) makes for the wall to fight from behind it
+        if (terrain.on && LANE.wallBands.length && (s.z > LANE.wallBands[0][1] || s.z < LANE.wallBands[1][0])) s.plan = 'cover';
       }
       scene.add(s.group);
       this.list.push(s);
@@ -442,9 +510,10 @@ export class EnemyManager {
   update(dt: number, camX: number, spawning: boolean): void {
     const { level, fx, mech, bullets } = this.deps;
     this.clock += dt;
+    if (!this.guardsPosted) this.postGuards();
     if (spawning) this.failsafe(dt, camX);
     this.camX = camX;
-    if (spawning) { this.spawn(dt, camX); this.runEvents(camX); }
+    if (spawning && !DEBUG.noResistance) { this.spawn(dt, camX); this.runEvents(camX); }
     if (level.canSpawn) this.spawnBoss(camX);
     if (level.index !== this.bossScene) this.boss = null;
     if (this.boss) {
@@ -455,8 +524,15 @@ export class EnemyManager {
     chest.copy(mech.pivotWorld);
     for (let i = this.list.length - 1; i >= 0; i--) {
       const e = this.list[i];
+      // The enemies' own logic is written for flat ground (height 0). Over dunes each one is put back on the flat for its turn and
+      // lifted onto the ground again after it: what it does (its stance, its gun, where it lands) works as it always did.
+      const lift = this.lifted.get(e) ?? 0;
+      if (lift !== 0) e.group.position.y -= lift;
+      const tilt = this.tilted.get(e);
+      if (tilt) e.group.quaternion.premultiply(tilt).normalize();
       e.update(dt, mech.root.position, fx, (from, miss, opts) => {
         if (!spawning) return;
+        from.y += lift;                    // the muzzle is where it is on the dune, not on the flat
         // aimed at where the mech's chest is right now, off by a random amount that grows with distance: a mech
         // that keeps moving walks out of the way of the bullets
         const spread = (ENEMY_FIRE.spreadBase + ENEMY_FIRE.spreadPerUnit * from.distanceTo(chest)) * (opts?.precision ?? 1);
@@ -467,6 +543,7 @@ export class EnemyManager {
         );
         bullets.fire(from, shotAt, opts?.speed, opts?.heavy);
       });
+      if (terrain.on) this.carryOnDunes(e);
       if (e instanceof Soldier && e.alive && this.underFoot(e)) e.splat(fx);
       if (e instanceof CannonUnit && e.needsCrew) this.recruit(e);
       // a gun with no crew left is out of the fight: it no longer has to be destroyed to clear the scene
